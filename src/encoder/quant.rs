@@ -25,7 +25,7 @@
 //! zeroing everything after it) and zeroes whole coded sub-blocks
 //! whose `coded_sub_block_flag == 0` alternative is cheaper.
 //!
-//! **Sign data hiding** ([`apply_sign_hiding`]): for every 4x4
+//! **Sign data hiding** (`apply_sign_hiding`): for every 4x4
 //! sub-block where `signHidden` holds (`lastSigScanPos −
 //! firstSigScanPos > 3`), the decoder infers the sign of the
 //! first-in-scan-order coefficient from the parity of `sumAbsLevel`;

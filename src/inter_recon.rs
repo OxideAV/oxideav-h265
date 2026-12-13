@@ -1588,7 +1588,7 @@ pub struct FilterInputs<'a> {
 }
 
 /// §8.7 — deblock then SAO the reconstructed picture in place; with
-/// `workers > 1` the passes run row-parallel ([`filter_picture_parallel`]).
+/// `workers > 1` the passes run row-parallel (`filter_picture_parallel`).
 #[must_use]
 pub fn filter_picture(mut pic: Picture, inputs: &FilterInputs<'_>, workers: usize) -> Picture {
     let FilterInputs {

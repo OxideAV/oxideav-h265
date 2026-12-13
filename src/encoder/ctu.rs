@@ -138,7 +138,7 @@ pub struct TreeCfg {
     /// through the RD-elected RQT, the cheapest kept.
     pub intra_rd: u8,
     /// Decision speed: 0 = the rate-distortion search below; 1 = the
-    /// speed-first decisions of [`fast`] (32 / 16 / 8 CUs with one
+    /// speed-first decisions of `fast` (32 / 16 / 8 CUs with one
     /// TU each, SATD-pruned candidates, a single deblocking pass at
     /// zero offsets). 4:2:0 pictures only; other layouts keep the
     /// search.

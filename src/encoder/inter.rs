@@ -35,7 +35,7 @@
 //! the picture's in-progress [`MotionField`] and the §6.4.2
 //! availability of [`crate::availability::PictureTiling`]), its
 //! prediction through the decode-side §8.5.3.3 driver
-//! ([`predict_inter_pu`]), and its reconstruction through the
+//! (`predict_inter_pu`), and its reconstruction through the
 //! decode-side §8.6 scaling/transform — so the encoder's reference
 //! buffer is bit-identical to a conforming decoder's output (in-loop
 //! filters are off), which the roundtrip tests pin frame by frame.

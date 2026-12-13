@@ -1,6 +1,6 @@
 //! Encoder-side HRD signalling — the §E.2.2 `hrd_parameters( )`
 //! writer, the §D.2.2 / §D.2.3 SEI payload builders, and an exact
-//! Annex C CPB clock ([`HrdClock`]) the encoders consult so every
+//! Annex C CPB clock (`HrdClock`) the encoders consult so every
 //! emitted stream satisfies the §C.4 conformance conditions by
 //! construction.
 //!

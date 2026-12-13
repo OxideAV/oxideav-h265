@@ -15,7 +15,7 @@
 //! the explicit combine with identity weights reproduces the default
 //! §8.5.3.3.4.2 combine bit for bit, so a `weighted_pred_flag` stream
 //! never costs prediction quality. Motion search runs on
-//! pre-weighted reference copies ([`weighted_ref_planes`]) so a fade
+//! pre-weighted reference copies (`weighted_ref_planes`) so a fade
 //! does not bias the SAD; the exact prediction and reconstruction
 //! take the decoder's own [`SliceWpTables::resolve_pu`] combine.
 
@@ -195,7 +195,7 @@ fn resolve_entry(e: &WpRefEntry, fmt: SampleFmt) -> WpListWeights {
 /// Fit one `pred_weight_table( )` for a frame against its 8-bit
 /// 4:2:0 references: per reference and component a least-squares
 /// weight / offset over the 2x2-subsampled picture, kept only when
-/// it differs materially from identity. See [`estimate_wide`].
+/// it differs materially from identity. See `estimate_wide`.
 #[must_use]
 pub fn estimate(
     frame: &YuvFrame<'_>,

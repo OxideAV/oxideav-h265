@@ -5,7 +5,7 @@
 //! `vps_vui_bsp_hrd_params( )` (F.7.3.2.1.6) sub-structures.
 //!
 //! The parse materialises every syntax element into typed fields and
-//! derives the F.7.4.3.1.1 layer model ([`LayerModel`]): the
+//! derives the F.7.4.3.1.1 layer model (`LayerModel`): the
 //! `LayerIdxInVps` map, the Table F.1 scalability identifiers
 //! (`ViewOrderIdx`, `DependencyId`, `AuxId`), `ViewId`, the direct /
 //! transitive dependency matrices (`NumDirectRefLayers`,

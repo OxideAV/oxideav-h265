@@ -193,7 +193,7 @@ pub struct ProfileTierLevel {
     /// `general_constraint_indicator_flags` field. The §7.3.3
     /// profile-conditional constraint flags live here — e.g.
     /// `general_one_picture_only_constraint_flag` (Main 10 Still
-    /// Picture: bit 47 − 11 = 36 when profile 2 / compat[2] is set).
+    /// Picture: bit 47 − 11 = 36 when profile 2 / `compat[2]` is set).
     pub general_constraint_indicator_flags: u64,
     /// For each present sub-layer, whether its profile entry was
     /// signalled (`sub_layer_profile_present_flag[i]`).

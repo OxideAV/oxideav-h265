@@ -34,7 +34,7 @@
 //!   `num_ref_idx` override is signalled on the pyramid slices.
 //!
 //! Reconstruction stays the decode-side truth: every slice
-//! reconstructs through the shared [`encode_inter_slice`] pass
+//! reconstructs through the shared `encode_inter_slice` pass
 //! (decode-side prediction, transform and §8.7 in-loop filters), so
 //! a conforming decoder's output is bit-identical to the encoder's
 //! per-frame reconstruction — pinned by the roundtrip tests in

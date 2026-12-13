@@ -33,17 +33,17 @@
 //!   too. The elected parameters are applied with
 //!   [`crate::sao::apply_sao_picture_full`] — the same picture-level
 //!   driver the decoder runs.
-//! * **Syntax** — [`encode_sao_ctb`] is the bin-exact §7.3.8.3
+//! * **Syntax** — `encode_sao_ctb` is the bin-exact §7.3.8.3
 //!   `sao( rx, ry )` dual of [`crate::slice_data::decode_sao`].
 //!
 //! Geometry contract: a single slice per picture, per-CTB QP through
-//! [`FilterInput::ctb_qps`] (constant, or the `cu_qp_delta` effective
+//! `FilterInput::ctb_qps` (constant, or the `cu_qp_delta` effective
 //! values under adaptive quantization) or the quadtree coder's per-CU
 //! descriptors, no PCM / transquant-bypass CUs (so the §8.7
 //! `NoFilterMap` is empty). The legacy coders pass `u8` 4:2:0 8-bit
 //! planes at `CtbSizeY == 16` with one coding unit per CTB; the
 //! quadtree coder passes `u16` planes at any chroma format / bit depth
-//! ([`FilterInput::fmt`]) — the SAO offset range (`sao_offset_abs`
+//! (`FilterInput::fmt`) — the SAO offset range (`sao_offset_abs`
 //! cMax `( 1 << ( Min( bitDepth, 10 ) − 5 ) ) − 1`), the band shift
 //! (`bitDepth − 5`) and the deblocking β / tC scaling follow it.
 
