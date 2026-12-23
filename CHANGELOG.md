@@ -10,6 +10,8 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 - Inverse transform kept in 16 bits, its column stage on eight columns at
   once. Output unchanged.
+- Sample adaptive offset in 16-bit lanes; the border rows of a CTB run with
+  the inner ones. Output unchanged.
 
 ## [0.0.20](https://github.com/OxideAV/oxideav-h265/compare/v0.0.19...v0.0.20) - 2026-12-13
 
