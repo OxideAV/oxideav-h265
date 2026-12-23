@@ -6,6 +6,20 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- A NAL unit or a picture that fails to decode no longer takes the rest of
+  its packet, the next picture or the next parameter sets with it; empty
+  units and zero padding in length-prefixed samples are passed over
+- Frames after a lost picture keep their own timestamps instead of moving
+  one picture earlier for each one lost
+
+### Added
+
+- The streaming decoder conceals a missing reference picture with the
+  nearest one it holds, instead of refusing every picture up to the next
+  random access point
+
 ## [0.0.20](https://github.com/OxideAV/oxideav-h265/compare/v0.0.19...v0.0.20) - 2026-12-13
 
 ### Other

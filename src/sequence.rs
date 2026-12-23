@@ -61,6 +61,8 @@ pub(crate) use wavefront::filter_picture_parallel;
 struct InFlightJob {
     /// The handle its DPB / output stand-ins carry.
     pending: crate::progress::Pending,
+    /// The timestamp of the packet the picture came in.
+    pts: Option<i64>,
     handle: std::thread::JoinHandle<frame_threads::JobOutput>,
 }
 
@@ -476,6 +478,18 @@ pub struct SequenceDecoder {
     /// Pictures skipped that way, not yet reported by
     /// [`Self::take_skipped_pictures`].
     skipped_pictures: usize,
+    /// Stand in for a missing reference picture instead of refusing the
+    /// picture that names it ([`Self::set_conceal_missing_references`]).
+    conceal_missing_references: bool,
+    /// The timestamp of the packet being fed ([`Self::begin_packet`]),
+    /// and whether a picture has started in it.
+    packet_pts: Option<i64>,
+    packet_has_picture: bool,
+    /// The timestamp of the packet the pending picture started in.
+    pending_pts: Option<i64>,
+    /// Timestamps of pictures that will not come out, not yet reported
+    /// by [`Self::take_unshown_pts`].
+    unshown_pts: Vec<i64>,
     /// The scaling list data (SPS form, PPS form) of the parameter sets
     /// active for each layer's most recent picture — the source of the
     /// F.7.4.3.2.1 / F.7.4.3.3.1 scaling list inference.
@@ -740,17 +754,48 @@ impl SequenceDecoder {
     /// # Errors
     /// Any parse / decode error.
     pub fn push_nal_unit(&mut self, unit: NalUnit) -> Result<(), SequenceError> {
+        // §7.4.2.2: nuh_layer_id 63 is reserved — decoders ignore all
+        // data that follows it in a NAL unit (the unit does not even
+        // delimit a picture or an access unit).
+        if unit.header.nuh_layer_id == 63 {
+            return Ok(());
+        }
+        // The unit that shows the pending picture to be complete is not
+        // part of it: it is taken in even when that picture turns out
+        // not to decode, or one damaged picture would cost the next one
+        // (or the parameter sets the next ones need).
+        let previous = if Self::ends_picture(&unit) {
+            self.finish_picture()
+        } else {
+            Ok(())
+        };
+        let accepted = self.accept_nal_unit(unit);
+        previous.and(accepted)
+    }
+
+    /// Whether the pending picture is complete when `unit` arrives: a
+    /// VCL NAL with first_slice_segment_in_pic_flag set starts a new
+    /// picture, and (§7.4.2.4.4) a VPS / SPS / PPS NAL unit with
+    /// nuh_layer_id 0 succeeding a VCL NAL unit starts a new access
+    /// unit. The picture is decoded BEFORE an arriving parameter set
+    /// can overwrite the sets it was coded against (streams legally
+    /// re-send a parameter set with the same id and new content for the
+    /// next CVS / picture).
+    fn ends_picture(unit: &NalUnit) -> bool {
+        if unit.header.is_vcl() {
+            unit.rbsp.first().is_some_and(|b| b & 0x80 != 0)
+        } else {
+            unit.header.nuh_layer_id == 0
+                && matches!(unit.header.nal_unit_type, NAL_VPS | NAL_SPS | NAL_PPS)
+        }
+    }
+
+    fn accept_nal_unit(&mut self, unit: NalUnit) -> Result<(), SequenceError> {
         let NalUnit {
             header,
             rbsp,
             escaped,
         } = unit;
-        // §7.4.2.2: nuh_layer_id 63 is reserved — decoders ignore all
-        // data that follows it in a NAL unit (the unit does not even
-        // delimit a picture or an access unit).
-        if header.nuh_layer_id == 63 {
-            return Ok(());
-        }
         if header.is_vcl() {
             // §7.4.2.4.4 / F.7.4.2.4.4: a VCL NAL with
             // first_slice_segment_in_pic_flag set starts a new picture;
@@ -758,9 +803,6 @@ impl SequenceDecoder {
             // layer already in the access unit (or that follows an
             // AU-starting non-VCL NAL unit) starts a new access unit.
             let first_in_pic = rbsp.first().is_some_and(|b| b & 0x80 != 0);
-            if first_in_pic {
-                self.finish_picture()?;
-            }
             let plan = self.plan();
             if !plan.decode.contains(&header.nuh_layer_id) {
                 // F.10.1 sub-bitstream extraction: layers outside the
@@ -814,6 +856,10 @@ impl SequenceDecoder {
                 pps,
                 layer_ctx.as_ref(),
             )?;
+            if self.pending.is_empty() {
+                self.pending_pts = self.packet_pts;
+                self.packet_has_picture = true;
+            }
             self.pending.push(SegmentData {
                 nal_type: header.nal_unit_type,
                 temporal_id: header.temporal_id,
@@ -826,16 +872,6 @@ impl SequenceDecoder {
         }
         match header.nal_unit_type {
             NAL_VPS => {
-                // §7.4.2.4.4: a VPS / SPS / PPS NAL unit (nuh_layer_id
-                // 0) succeeding a VCL NAL unit starts a NEW access
-                // unit — the pending picture is complete. Decode it
-                // BEFORE the arriving parameter set can overwrite the
-                // sets it was coded against (streams legally re-send
-                // a parameter set with the same id and new content for
-                // the next CVS / picture).
-                if header.nuh_layer_id == 0 {
-                    self.finish_picture()?;
-                }
                 let vps = HevcVps::parse(&rbsp)
                     .map_err(|_| SequenceError::Malformed("video parameter set failed to parse"))?;
                 let vps_id = vps.vps_id;
@@ -853,9 +889,6 @@ impl SequenceDecoder {
                 }
             }
             NAL_SPS => {
-                if header.nuh_layer_id == 0 {
-                    self.finish_picture()?;
-                }
                 // F.7.3.2.2.1: the SPS of a non-base layer may infer its
                 // fields from the VPS it names (its leading u(4)).
                 let vps_id = rbsp.first().map(|b| b >> 4).unwrap_or(0);
@@ -878,9 +911,6 @@ impl SequenceDecoder {
                 self.plan = None;
             }
             NAL_PPS => {
-                if header.nuh_layer_id == 0 {
-                    self.finish_picture()?;
-                }
                 let pps = PicParameterSet::parse(&rbsp)?;
                 self.pps.insert(pps.pps_id, pps);
             }
@@ -899,9 +929,8 @@ impl SequenceDecoder {
         self.flushing = true;
         let pending = self.finish_picture();
         self.flushing = false;
-        let workers = self.collect_done(true);
-        pending?;
-        workers
+        // The workers' pictures precede the pending one: so do their errors.
+        self.collect_done(true).and(pending)
     }
 
     /// The number of coded pictures skipped since the last call (RASL
@@ -909,6 +938,37 @@ impl SequenceDecoder {
     /// will never come out of [`Self::take_decoded`].
     pub(crate) fn take_skipped_pictures(&mut self) -> usize {
         std::mem::take(&mut self.skipped_pictures)
+    }
+
+    /// Conceal losses: a reference picture the DPB does not hold (its
+    /// packet was lost or did not decode) is replaced by the nearest
+    /// picture of the same format, as if the picture had been repeated.
+    /// Off by default: the picture is then refused with
+    /// [`ReconError::MissingReference`], and with it every later one up
+    /// to the next random access point.
+    pub(crate) fn set_conceal_missing_references(&mut self, conceal: bool) {
+        self.conceal_missing_references = conceal;
+    }
+
+    /// Announce the packet the next NAL units come from.
+    pub(crate) fn begin_packet(&mut self, pts: Option<i64>) {
+        self.packet_pts = pts;
+        self.packet_has_picture = false;
+    }
+
+    /// Close the packet [`Self::begin_packet`] opened: one in which no
+    /// picture started gives its timestamp to none.
+    pub(crate) fn end_packet(&mut self) {
+        if !self.packet_has_picture {
+            self.unshown_pts.extend(self.packet_pts);
+        }
+    }
+
+    /// The timestamps, since the last call, of the packets whose picture
+    /// will never come out of [`Self::take_decoded`]: one that did not
+    /// decode, or that is not meant for output.
+    pub(crate) fn take_unshown_pts(&mut self) -> Vec<i64> {
+        std::mem::take(&mut self.unshown_pts)
     }
 
     /// Forget the stream position for a seek: drop the picture being
@@ -922,6 +982,7 @@ impl SequenceDecoder {
         self.pending.clear();
         let _ = self.collect_done(true);
         self.deferred_error = None;
+        self.unshown_pts.clear();
         self.release_references();
         self.frames.clear();
         self.au = AccessUnit {
@@ -975,6 +1036,20 @@ impl SequenceDecoder {
         self.collect(if block { usize::MAX } else { 0 })
     }
 
+    /// [`Self::collect`] ahead of decoding another picture: an earlier
+    /// picture's error is kept for the next call that can report it, so
+    /// that it does not take this picture down too.
+    fn collect_deferring(&mut self, wait_for: usize) {
+        if let Err(e) = self.collect(wait_for) {
+            self.deferred_error.get_or_insert(e);
+        }
+    }
+
+    /// The error of a worker not reported by any call yet.
+    pub(crate) fn take_deferred_error(&mut self) -> Option<SequenceError> {
+        self.deferred_error.take()
+    }
+
     /// [`Self::collect_done`] waiting for the oldest `wait_for` workers
     /// and taking any later one already done.
     fn collect(&mut self, mut wait_for: usize) -> Result<(), SequenceError> {
@@ -1005,6 +1080,7 @@ impl SequenceDecoder {
                 }
             }
             if failed {
+                self.unshown_pts.extend(job.pts);
                 self.frames
                     .retain(|f| !f.picture.is_pending_on(&job.pending));
             } else {
@@ -1049,7 +1125,11 @@ impl SequenceDecoder {
             return Ok(());
         }
         let segs = std::mem::take(&mut self.pending);
-        self.decode_picture(&segs)
+        let decoded = self.decode_picture(&segs);
+        if decoded.is_err() {
+            self.unshown_pts.extend(self.pending_pts);
+        }
+        decoded
     }
 
     fn decode_picture(&mut self, segs: &[SegmentData]) -> Result<(), SequenceError> {
@@ -1083,9 +1163,9 @@ impl SequenceDecoder {
             // At most `threads` pictures in flight: wait for the oldest
             // ones beyond that.
             let excess = (self.inflight.len() + 1).saturating_sub(self.threads);
-            self.collect(excess)?;
+            self.collect_deferring(excess);
         } else if !self.inflight.is_empty() {
-            self.collect_done(true)?;
+            self.collect_deferring(usize::MAX);
         }
         let pps = self
             .pps
@@ -1262,6 +1342,15 @@ impl SequenceDecoder {
                     bit_depth_luma: sps.bit_depth_luma(),
                     bit_depth_chroma: sps.bit_depth_chroma(),
                 }),
+            conceal_missing: (self.conceal_missing_references && !plan.multi_layer).then(|| {
+                UnavailableFormat {
+                    width: geom.width as usize,
+                    height: geom.height as usize,
+                    chroma_array_type: geom.chroma_array_type,
+                    bit_depth_luma: sps.bit_depth_luma(),
+                    bit_depth_chroma: sps.bit_depth_chroma(),
+                }
+            }),
             ..LayeredPictureInputs::default()
         };
         // Entries re-marked "used for long-term reference" for this
@@ -1645,6 +1734,7 @@ impl SequenceDecoder {
                 })?;
             self.inflight.push_back(InFlightJob {
                 pending: pending.clone(),
+                pts: self.pending_pts,
                 handle,
             });
             (
@@ -1719,6 +1809,9 @@ impl SequenceDecoder {
         let output = indep.header.pic_output_flag
             && plan.output.contains(&layer_id)
             && (layer_id == 0 || initialized || self.output_uninitialized_layers);
+        if !output && !plan.multi_layer {
+            self.unshown_pts.extend(self.pending_pts);
+        }
         let poc = ref_state.poc;
         let view_id = ext.map_or(0, |e| e.layers.view_id_of(layer_id));
         self.traits
