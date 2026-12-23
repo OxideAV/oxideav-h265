@@ -942,6 +942,87 @@ pub struct EdgeQp {
     pub bit_depth: u8,
 }
 
+/// One sample position of an edge segment on its four lines.
+type Lines = [i32; 4];
+
+/// `f` on each line. Written out and by value, so that every step below
+/// is one operation on a vector of four.
+#[inline(always)]
+fn lines(f: impl Fn(usize) -> i32) -> Lines {
+    [f(0), f(1), f(2), f(3)]
+}
+
+/// [`filter_luma_sample`] on the four lines of an edge segment at once
+/// (`p[ i ][ k ]`, `q[ i ][ k ]` with `k` the line), which share the
+/// §8.7.2.5.3 decision. Returns `p0 ..= p2` and `q0 ..= q2`; a line
+/// whose `delta` is too large for the weak filter comes back unchanged.
+#[inline(always)]
+fn filter_luma_lines(
+    p: &[Lines; 4],
+    q: &[Lines; 4],
+    dec: &LumaEdgeDecision,
+    bit_depth: u8,
+) -> ([Lines; 3], [Lines; 3]) {
+    let ([p0, p1, p2, p3], [q0, q1, q2, q3]) = (*p, *q);
+    let tc = dec.tc;
+    let clip3 = |lo: i32, hi: i32, v: i32| v.max(lo).min(hi);
+    if dec.de == 2 {
+        // Strong filter (eqs. 8-389..8-394).
+        let near = |s: Lines, v: Lines| lines(|k| clip3(s[k] - 2 * tc, s[k] + 2 * tc, v[k]));
+        let mid = lines(|k| p0[k] + q0[k]);
+        let p_out = [
+            near(
+                p0,
+                lines(|k| (p2[k] + 2 * p1[k] + 2 * mid[k] + q1[k] + 4) >> 3),
+            ),
+            near(p1, lines(|k| (p2[k] + p1[k] + mid[k] + 2) >> 2)),
+            near(
+                p2,
+                lines(|k| (2 * p3[k] + 3 * p2[k] + p1[k] + mid[k] + 4) >> 3),
+            ),
+        ];
+        let q_out = [
+            near(
+                q0,
+                lines(|k| (p1[k] + 2 * mid[k] + 2 * q1[k] + q2[k] + 4) >> 3),
+            ),
+            near(q1, lines(|k| (mid[k] + q1[k] + q2[k] + 2) >> 2)),
+            near(
+                q2,
+                lines(|k| (mid[k] + q1[k] + 3 * q2[k] + 2 * q3[k] + 4) >> 3),
+            ),
+        ];
+        return (p_out, q_out);
+    }
+    // Weak filter (eqs. 8-395..8-402).
+    let max = (1i32 << bit_depth) - 1;
+    let half = tc >> 1;
+    let delta = lines(|k| (9 * (q0[k] - p0[k]) - 3 * (q1[k] - p1[k]) + 8) >> 4);
+    // All ones on the lines the filter applies to: elsewhere the changes
+    // are zero, and `Clip1` keeps the sample.
+    let on = lines(|k| -i32::from(delta[k].abs() < tc * 10));
+    let delta = lines(|k| clip3(-tc, tc, delta[k]) & on[k]);
+    let inner = |s0: Lines, s1: Lines, s2: Lines, delta: Lines| {
+        lines(|k| {
+            clip3(
+                -half,
+                half,
+                (((s2[k] + s0[k] + 1) >> 1) - s1[k] + delta[k]) >> 1,
+            ) & on[k]
+        })
+    };
+    let minus_delta = delta.map(|d| -d);
+    let change = |s: Lines, d: Lines| lines(|k| clip3(0, max, s[k] + d[k]));
+    (
+        [change(p0, delta), change(p1, inner(p0, p1, p2, delta)), p2],
+        [
+            change(q0, minus_delta),
+            change(q1, inner(q0, q1, q2, minus_delta)),
+            q2,
+        ],
+    )
+}
+
 /// §8.7.2.5.4 — filtering process for a luma block edge.
 ///
 /// Filters the 4-row edge segment positioned by `pos` (the `q0,0`
@@ -994,54 +1075,67 @@ pub fn filter_luma_block_edge_gated(
         qp.bit_depth,
     );
     let bit_depth = qp.bit_depth;
-    // The segment as sample indices: `q0,k` sits at `o + k * along`,
-    // `qi,k` `i * across` further, `pi,k` `( i + 1 ) * across` before.
+    // The segment's four lines as lanes: `p[ i ][ k ]`, `q[ i ][ k ]`.
+    // `q0,k` sits at `o + k * along`, `qi,k` `i * across` further,
+    // `pi,k` `( i + 1 ) * across` before.
     let (along, across) = plane.edge_steps(edge);
     let o = (ey - plane.y_origin) * plane.stride + ex;
-    let line = |samples: &[u16], k: usize| -> ([i32; 4], [i32; 4]) {
-        let b = o + k * along;
-        (
-            core::array::from_fn(|i| i32::from(samples[b - (i + 1) * across])),
-            core::array::from_fn(|i| i32::from(samples[b + i * across])),
-        )
-    };
-    // The decision grid: rows k=0 and k=3, samples i=0..3 each side.
-    let (p_first, q_first) = line(plane.samples, 0);
-    let (p_last, q_last) = line(plane.samples, 3);
-    let pg: [[i32; 2]; 4] = core::array::from_fn(|i| [p_first[i], p_last[i]]);
-    let qg: [[i32; 2]; 4] = core::array::from_fn(|i| [q_first[i], q_last[i]]);
-    let dec = luma_edge_decision(pg, qg, beta, tc);
+    let seg = &plane.samples[o - 4 * across..];
+    let mut v = [[0i32; 4]; 8];
+    match edge {
+        EdgeType::Vertical => {
+            for k in 0..4 {
+                let line: &[u16; 8] = seg[k * along..].first_chunk().expect("8 samples");
+                for (lanes, &s) in v.iter_mut().zip(line) {
+                    lanes[k] = i32::from(s);
+                }
+            }
+        }
+        EdgeType::Horizontal => {
+            for (i, lanes) in v.iter_mut().enumerate() {
+                let row: &[u16; 4] = seg[i * across..].first_chunk().expect("4 samples");
+                *lanes = row.map(i32::from);
+            }
+        }
+    }
+    let p = [v[3], v[2], v[1], v[0]];
+    let q = [v[4], v[5], v[6], v[7]];
+    // The decision reads lines k = 0 and k = 3, samples i = 0..3 each side.
+    let ends = |side: &[[i32; 4]; 4]| side.map(|lanes| [lanes[0], lanes[3]]);
+    let dec = luma_edge_decision(ends(&p), ends(&q), beta, tc);
     if dec.de == 0 {
         return dec;
     }
-    // Apply the filter to each of the 4 rows (eq. 8-372/8-373 layout).
-    for k in 0..4 {
-        let (p, q) = line(plane.samples, k);
-        let out = filter_luma_sample(p, q, dec.de, dec.dep, dec.deq, tc, bit_depth);
-        let b = o + k * along;
-        match no_filter {
-            None => {
-                for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
-                    plane.samples[b - (i + 1) * across] = v as u16;
-                }
-                for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
-                    plane.samples[b + j * across] = v as u16;
-                }
-            }
-            Some(m) => {
-                for (i, &v) in out.p.iter().enumerate().take(out.ndp) {
-                    let (px, py) = plane.edge_xy(ex, ey, edge, true, i, k);
-                    if m.at_luma(px, py) {
-                        continue; // §8.7.2.5.4 nDp = 0 (PCM / bypass / palette)
+    let (p_out, q_out) = filter_luma_lines(&p, &q, &dec, bit_depth);
+    // eqs. 8-372 / 8-373: a line the weak filter leaves alone stores its
+    // own samples back.
+    let (ndp, ndq) = if dec.de == 2 {
+        (3, 3)
+    } else {
+        (usize::from(dec.dep) + 1, usize::from(dec.deq) + 1)
+    };
+    let sides = [(true, &p_out, ndp), (false, &q_out, ndq)];
+    for (side_p, rows, n) in sides {
+        for (i, lanes) in rows.iter().enumerate().take(n) {
+            let row = if side_p {
+                o - (i + 1) * across
+            } else {
+                o + i * across
+            };
+            match no_filter {
+                None => {
+                    for (k, &s) in lanes.iter().enumerate() {
+                        plane.samples[row + k * along] = s as u16;
                     }
-                    plane.set(px, py, v);
                 }
-                for (j, &v) in out.q.iter().enumerate().take(out.ndq) {
-                    let (qx, qy) = plane.edge_xy(ex, ey, edge, false, j, k);
-                    if m.at_luma(qx, qy) {
-                        continue; // §8.7.2.5.4 nDq = 0
+                Some(m) => {
+                    for (k, &s) in lanes.iter().enumerate() {
+                        let (x, y) = plane.edge_xy(ex, ey, edge, side_p, i, k);
+                        // §8.7.2.5.4 nDp / nDq = 0 (PCM / bypass / palette)
+                        if !m.at_luma(x, y) {
+                            plane.set(x, y, s);
+                        }
                     }
-                    plane.set(qx, qy, v);
                 }
             }
         }
@@ -2592,6 +2686,57 @@ mod tests {
 
     /// §8.7.2.5.3: a perfectly flat edge (d=0 < β) with no step picks the
     /// strong filter (dE=2) and sets dEp=dEq=1 (dp=dq=0 < threshold).
+    /// The four-line filter equals the per-sample equations on every
+    /// decision, bit depth and sign of step.
+    #[test]
+    fn four_line_filter_matches_the_per_sample_filter() {
+        let mut seed = 0x9E37_79B9u32;
+        let mut next = |n: i32| {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            (seed >> 8) as i32 % n
+        };
+        for bit_depth in [8u8, 10, 12] {
+            let max = (1 << bit_depth) - 1;
+            for trial in 0..4000 {
+                let base = next(max + 1);
+                let spread = [4, 24, 400, max][trial % 4];
+                let mut lines = || {
+                    [[0i32; 4]; 4]
+                        .map(|r| r.map(|_| (base + next(spread) - next(spread)).clamp(0, max)))
+                };
+                let (p, q) = (lines(), lines());
+                let tc = next(25) << (bit_depth - 8);
+                for (de, dep, deq) in [(2, 0, 0), (1, 0, 0), (1, 0, 1), (1, 1, 0), (1, 1, 1)] {
+                    let dec = LumaEdgeDecision {
+                        de,
+                        dep,
+                        deq,
+                        beta: 0,
+                        tc,
+                    };
+                    let (p_out, q_out) = filter_luma_lines(&p, &q, &dec, bit_depth);
+                    for k in 0..4 {
+                        let line = |s: &[[i32; 4]; 4]| s.map(|r| r[k]);
+                        let want =
+                            filter_luma_sample(line(&p), line(&q), de, dep, deq, tc, bit_depth);
+                        // The samples §8.7.2.5.7 changes: nDp and nDq.
+                        let (ndp, ndq) = if de == 2 {
+                            (3, 3)
+                        } else {
+                            (usize::from(dep) + 1, usize::from(deq) + 1)
+                        };
+                        let what = format!("de {de} dep {dep} deq {deq} depth {bit_depth}");
+                        let got = (p_out.map(|r| r[k]), q_out.map(|r| r[k]));
+                        assert_eq!(got.0[..ndp], want.p[..ndp], "p side, {what}");
+                        assert_eq!(got.1[..ndq], want.q[..ndq], "q side, {what}");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn edge_decision_flat_is_strong() {
         let flat = [[128, 128], [128, 128], [128, 128], [128, 128]];
