@@ -945,9 +945,18 @@ impl SequenceDecoder {
     /// picture of the same format, as if the picture had been repeated.
     /// Off by default: the picture is then refused with
     /// [`ReconError::MissingReference`], and with it every later one up
-    /// to the next random access point.
-    pub(crate) fn set_conceal_missing_references(&mut self, conceal: bool) {
+    /// to the next random access point. Single-layer bitstreams only (a
+    /// multi-layer one is decoded as if this were off); with nothing of
+    /// the picture's format in the DPB the picture is refused either
+    /// way. The registry's `conceal_missing_references` option.
+    pub fn set_conceal_missing_references(&mut self, conceal: bool) {
         self.conceal_missing_references = conceal;
+    }
+
+    /// Whether [`Self::set_conceal_missing_references`] is on.
+    #[must_use]
+    pub fn conceal_missing_references(&self) -> bool {
+        self.conceal_missing_references
     }
 
     /// Announce the packet the next NAL units come from.

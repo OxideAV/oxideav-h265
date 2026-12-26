@@ -29,6 +29,15 @@ and encoding, call `oxideav_h265::register(&mut ctx)` on an
 `oxideav_core::RuntimeContext`. The registry recognises `h265` and
 `hevc`.
 
+A picture whose reference picture is missing (a lost or damaged packet)
+is refused with an error, and so are the pictures after it up to the
+next random access point. The decoder option
+`conceal_missing_references=true`
+(`H265DecoderOptions::with_conceal_missing_references`,
+`SequenceDecoder::set_conceal_missing_references`) makes it go on
+instead, with the nearest picture it holds standing in for the missing
+one; it is off by default.
+
 ## Not yet implemented
 
 * Encoder tools beyond the current set: SCC-tool (palette / IBC /

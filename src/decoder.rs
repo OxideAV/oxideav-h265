@@ -93,8 +93,9 @@ impl std::fmt::Debug for H265Decoder {
 
 /// The decoder's options: the typed form of the `CodecParameters::
 /// options` keys [`make_decoder`] reads, and the argument of
-/// [`make_decoder_with_options`]. All of them concern multi-layer
-/// (Annex F / G / H) streams; a single-layer stream ignores them.
+/// [`make_decoder_with_options`]. All but
+/// [`Self::conceal_missing_references`] concern multi-layer (Annex F /
+/// G / H) streams; a single-layer stream ignores those.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct H265DecoderOptions {
@@ -119,6 +120,15 @@ pub struct H265DecoderOptions {
     /// default. See
     /// [`SequenceDecoder::set_output_uninitialized_layers`].
     pub output_uninitialized_layers: bool,
+    /// `conceal_missing_references`: a reference picture the decoder
+    /// does not hold (its packet was lost or did not decode) is
+    /// replaced by the nearest picture of the same format it does
+    /// hold, so that the pictures after a loss come out — imperfect —
+    /// instead of being refused up to the next random access point.
+    /// Off by default: a picture whose reference is missing is refused
+    /// with an error. Single-layer streams only. See
+    /// [`SequenceDecoder::set_conceal_missing_references`].
+    pub conceal_missing_references: bool,
 }
 
 impl H265DecoderOptions {
@@ -160,6 +170,13 @@ impl H265DecoderOptions {
     #[must_use]
     pub fn with_output_uninitialized_layers(mut self, enabled: bool) -> Self {
         self.output_uninitialized_layers = enabled;
+        self
+    }
+
+    /// Set [`Self::conceal_missing_references`].
+    #[must_use]
+    pub fn with_conceal_missing_references(mut self, enabled: bool) -> Self {
+        self.conceal_missing_references = enabled;
         self
     }
 
@@ -233,6 +250,12 @@ impl CodecOptionsStruct for H265DecoderOptions {
             default: OptionValue::Bool(false),
             help: "multi-layer: also output the pictures of an enhancement layer not initialized yet (entered at a non-IRAP picture)",
         },
+        OptionField {
+            name: "conceal_missing_references",
+            kind: OptionKind::Bool,
+            default: OptionValue::Bool(false),
+            help: "loss concealment: replace a reference picture the decoder does not hold by the nearest one it holds instead of refusing the picture (single-layer streams)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> Result<()> {
@@ -244,6 +267,7 @@ impl CodecOptionsStruct for H265DecoderOptions {
             "output_uninitialized_layers" => {
                 self.output_uninitialized_layers = value.as_bool()?;
             }
+            "conceal_missing_references" => self.conceal_missing_references = value.as_bool()?,
             other => {
                 return Err(Error::InvalidData(format!("unknown option '{other}'")));
             }
@@ -277,6 +301,12 @@ impl CodecOptionsStruct for H265DecoderOptions {
 /// enhancement layer that is not initialized yet — a layer entered at
 /// a non-IRAP picture, which F.8.1.6 otherwise decodes without output
 /// ([`SequenceDecoder::set_output_uninitialized_layers`]).
+/// `conceal_missing_references` (a boolean; default off) makes the
+/// decoder go on after a loss: a reference picture it does not hold is
+/// replaced by the nearest picture of the same format it holds, where
+/// by default the picture naming it is refused with an error, and so
+/// is every later one up to the next random access point
+/// ([`SequenceDecoder::set_conceal_missing_references`]).
 /// [`H265DecoderOptions`] is the typed form of these keys (its schema
 /// is declared on the registry entry); keys it does not list are
 /// ignored.
@@ -315,9 +345,7 @@ pub fn make_decoder_with_options(
     let mut nal_length_size = None;
     seq.set_layer_target(options.layer_target()?);
     seq.set_output_uninitialized_layers(options.output_uninitialized_layers);
-    // Playback goes on after a loss instead of stopping at the next
-    // picture that refers to it.
-    seq.set_conceal_missing_references(true);
+    seq.set_conceal_missing_references(options.conceal_missing_references);
     if !params.extradata.is_empty() {
         if extradata_is_hvcc(&params.extradata) {
             // hvcC record: out-of-band VPS/SPS/PPS (+ SEI) arrays,

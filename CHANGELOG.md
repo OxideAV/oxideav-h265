@@ -25,9 +25,12 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- The streaming decoder conceals a missing reference picture with the
-  nearest one it holds, instead of refusing every picture up to the next
-  random access point
+- Opt-in loss concealment: with the `conceal_missing_references` decoder
+  option (`H265DecoderOptions::with_conceal_missing_references`,
+  `SequenceDecoder::set_conceal_missing_references`) a missing reference
+  picture is replaced by the nearest one the decoder holds, instead of
+  every picture up to the next random access point being refused. Off by
+  default: a missing reference is still reported as an error
 
 ## [0.0.20](https://github.com/OxideAV/oxideav-h265/compare/v0.0.19...v0.0.20) - 2026-12-13
 
