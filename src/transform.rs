@@ -845,10 +845,14 @@ pub fn residual_block_into(
                 got: m.dim as usize * m.dim as usize,
             });
         }
-        if count <= 64 {
-            scaled_inverse::<64>(levels, scaling, &params, log2_tbs, bd_shift, r);
-        } else {
-            scaled_inverse::<1024>(levels, scaling, &params, log2_tbs, bd_shift, r);
+        match n_tbs {
+            _ if params.extended_precision => {
+                scaled_inverse_extended(levels, scaling, &params, log2_tbs, bd_shift, r);
+            }
+            4 => scaled_inverse::<4>(levels, scaling, &params, bd_shift, r),
+            8 => scaled_inverse::<8>(levels, scaling, &params, bd_shift, r),
+            16 => scaled_inverse::<16>(levels, scaling, &params, bd_shift, r),
+            _ => scaled_inverse::<32>(levels, scaling, &params, bd_shift, r),
         }
         return Ok(());
     }
@@ -895,13 +899,147 @@ pub fn residual_block_into(
 }
 
 /// §8.6.2 for a transformed block (`transform_skip_flag == 0`, no
-/// bypass): the §8.6.3 scaling ([`scale_coefficients`]' arithmetic)
-/// into a stack array of `NN >= nTbS²` entries, the §8.6.4 stages over
-/// the non-zero extent and the eq. 8-299 `bdShift`. A block whose only
-/// coefficient is the DCT's DC is a constant: both stages multiply by
-/// the basis row of 64s, so every residual sample is `64 · Clip( ( 64 ·
-/// d + 64 ) >> 7 )` before the `bdShift`.
-fn scaled_inverse<const NN: usize>(
+/// bypass) without extended precision: the §8.6.3 scaling
+/// ([`scale_coefficients`]' arithmetic), the §8.6.4 stages over the
+/// non-zero extent and the eq. 8-299 `bdShift`. Both stages take 16-bit
+/// inputs (`CoeffMin` / `CoeffMax` are the 16-bit range, which eq. 8-314
+/// clips to as well) and every sum fits 32 bits, so the block is kept in
+/// `i16` and the column stage runs on several columns at once.
+///
+/// A block whose only coefficient is the DCT's DC is a constant: both
+/// stages multiply by the basis row of 64s, so every residual sample is
+/// `64 · Clip( ( 64 · d + 64 ) >> 7 )` before the `bdShift`.
+fn scaled_inverse<const N: usize>(
+    levels: &[i32],
+    scaling: Option<&ScalingFactorMatrix>,
+    params: &BlockParams,
+    bd_shift: i32,
+    r: &mut [i32],
+) {
+    let scale_shift = i32::from(params.bit_depth) + N.trailing_zeros() as i32 + 10 - 15;
+    let level_scale = i64::from(LEVEL_SCALE[(params.q_p % 6) as usize]) << (params.q_p / 6);
+    let scale_round = 1i64 << (scale_shift - 1);
+    let clip16 = |v: i32| v.clamp(-32768, 32767) as i16;
+
+    let mut d = [[0i16; N]; N];
+    let (mut max_x, mut max_y, mut any) = (0usize, 0usize, false);
+    for (y, (lrow, drow)) in levels.as_chunks::<N>().0.iter().zip(&mut d).enumerate() {
+        // Most rows of a large block hold no level.
+        if lrow.iter().fold(0, |acc, &level| acc | level) == 0 {
+            continue;
+        }
+        for (x, (&level, dv)) in lrow.iter().zip(drow).enumerate() {
+            if level == 0 {
+                continue;
+            }
+            let m = scaling.map_or(16i64, |sf| i64::from(sf.at(x, y)));
+            let shifted = i64::from(level) * m * level_scale + scale_round;
+            let scaled = clip3(-32768, 32767, shifted >> scale_shift) as i16;
+            // A level can scale to zero; the extent follows the scaled
+            // coefficients, as the transform's own scan does.
+            if scaled != 0 {
+                *dv = scaled;
+                any = true;
+                max_x = max_x.max(x);
+                max_y = y;
+            }
+        }
+    }
+    if !any {
+        r.fill(0);
+        return;
+    }
+    let round = (1i32 << bd_shift) >> 1;
+    // §8.6.4 trType: 1 iff MODE_INTRA, nTbS == 4, cIdx == 0.
+    let tr_type = matches!(params.pred_mode, PredMode::Intra)
+        && N == 4
+        && matches!(params.component, Component::Luma);
+    if max_x == 0 && max_y == 0 && !tr_type {
+        let g = clip16((64 * i32::from(d[0][0]) + 64) >> 7);
+        r.fill((64 * i32::from(g) + round) >> bd_shift);
+        return;
+    }
+    // §8.6.4 steps 1 and 2: the column stage and the eq. 8-314 clip.
+    // Columns past the last non-zero one stay zero.
+    let mut g = [[0i16; N]; N];
+    if N == 4 {
+        synthesize_columns::<N, 4>(&d, max_y + 1, tr_type, 0, &mut g);
+    } else {
+        for x0 in (0..=max_x).step_by(8) {
+            synthesize_columns::<N, 8>(&d, max_y + 1, tr_type, x0, &mut g);
+        }
+    }
+    // Step 3, the row stage, and eq. 8-299.
+    for (row, out) in g.iter().zip(r.as_chunks_mut::<N>().0) {
+        let mut y = [0i32; N];
+        synthesize_1d(&row.map(i32::from), max_x + 1, tr_type, &mut y);
+        for (o, v) in out.iter_mut().zip(y) {
+            *o = (v + round) >> bd_shift;
+        }
+    }
+}
+
+/// The first `nz` rows of columns `x0 .. x0 + L` of `d` through the
+/// §8.6.4.2 transform, rounded and clipped by eq. 8-314 into `g`. The
+/// `L` columns are the lanes of every operation.
+///
+/// The DCT-II case is the even / odd regrouping of [`idct_even_odd`]
+/// from the inside out: `y[ .. m ]` holds the `m`-point synthesis of the
+/// inputs `0, N / m, 2N / m, ..`, and the inputs halfway between them
+/// extend it to `2m` points.
+#[inline(always)]
+fn synthesize_columns<const N: usize, const L: usize>(
+    d: &[[i16; N]; N],
+    nz: usize,
+    tr_type: bool,
+    x0: usize,
+    g: &mut [[i16; N]; N],
+) {
+    // Whole arrays by value: AArch64 then gets one vector operation per
+    // four columns, where a loop over borrowed lanes stays scalar.
+    let accumulate = |acc: [i32; L], weight: i32, j: usize| -> [i32; L] {
+        let x: [i16; L] = *d[j][x0..].first_chunk().expect("L columns from x0");
+        core::array::from_fn(|l| acc[l] + weight * i32::from(x[l]))
+    };
+    let nz = nz.min(N);
+    let mut y = [[0i32; L]; N];
+    if tr_type {
+        // eq. 8-316 DST-VII (4-point only; see `transform_1d`).
+        for (i, acc) in y.iter_mut().enumerate().take(4) {
+            for (j, row) in DST4.iter().enumerate().take(nz) {
+                *acc = accumulate(*acc, row[i], j);
+            }
+        }
+    } else {
+        y[0] = accumulate(y[0], DCT32[0][0], 0);
+        let mut m = 1;
+        while m < N {
+            let first = N / (2 * m);
+            for k in 0..m {
+                let mut odd = [0i32; L];
+                let mut j = first;
+                while j < nz {
+                    odd = accumulate(odd, DCT32[j * (32 / N)][k], j);
+                    j += 2 * first;
+                }
+                let even = y[k];
+                y[k] = core::array::from_fn(|l| even[l] + odd[l]);
+                y[2 * m - 1 - k] = core::array::from_fn(|l| even[l] - odd[l]);
+            }
+            m *= 2;
+        }
+    }
+    for (row, acc) in g.iter_mut().zip(&y) {
+        let out: [i16; L] =
+            core::array::from_fn(|l| ((acc[l] + 64) >> 7).clamp(-32768, 32767) as i16);
+        row[x0..x0 + L].copy_from_slice(&out);
+    }
+}
+
+/// [`scaled_inverse`] under `extended_precision_processing_flag`: the
+/// coefficient range grows with the bit depth, so the stages accumulate
+/// in `i64`.
+fn scaled_inverse_extended(
     levels: &[i32],
     scaling: Option<&ScalingFactorMatrix>,
     params: &BlockParams,
@@ -911,19 +1049,15 @@ fn scaled_inverse<const NN: usize>(
 ) {
     let n_tbs = params.n_tbs;
     let count = n_tbs * n_tbs;
-    let (bit_depth, extended_precision) = (params.bit_depth, params.extended_precision);
-    let log2_transform_range = if extended_precision {
-        core::cmp::max(15, bit_depth as i32 + 6)
-    } else {
-        15
-    };
+    let bit_depth = params.bit_depth;
+    let log2_transform_range = core::cmp::max(15, bit_depth as i32 + 6);
     let scale_shift = bit_depth as i32 + log2_tbs as i32 + 10 - log2_transform_range;
-    let (coeff_min, coeff_max) = coeff_range(bit_depth, extended_precision);
+    let (coeff_min, coeff_max) = coeff_range(bit_depth, true);
     let level_scale = LEVEL_SCALE[(params.q_p % 6) as usize] as i64;
     let qp_div6 = params.q_p / 6;
     let scale_round = 1i64 << (scale_shift - 1);
 
-    let mut d = [0i32; NN];
+    let mut d = [0i32; 1024];
     let (mut max_x, mut max_y, mut any) = (0usize, 0usize, false);
     for (y, (lrow, drow)) in levels
         .chunks_exact(n_tbs)
@@ -973,29 +1107,16 @@ fn scaled_inverse<const NN: usize>(
         r.fill(finish((64 * g) as i32));
         return;
     }
-    if extended_precision {
-        inverse_transform_passes::<i64>(
-            &d[..count],
-            n_tbs,
-            tr_type,
-            coeff_min,
-            coeff_max,
-            max_x,
-            max_y,
-            r,
-        );
-    } else {
-        inverse_transform_passes::<i32>(
-            &d[..count],
-            n_tbs,
-            tr_type,
-            coeff_min,
-            coeff_max,
-            max_x,
-            max_y,
-            r,
-        );
-    }
+    inverse_transform_passes::<i64>(
+        &d[..count],
+        n_tbs,
+        tr_type,
+        coeff_min,
+        coeff_max,
+        max_x,
+        max_y,
+        r,
+    );
     if bd_shift > 0 {
         for rv in r.iter_mut() {
             *rv = finish(*rv);
@@ -1457,6 +1578,67 @@ mod tests {
             }
         }
         assert_eq!(fast, dense);
+    }
+
+    /// The one-call transformed block equals the §8.6.3 scaling, the
+    /// §8.6.4 inverse transform and the eq. 8-299 shift run one after the
+    /// other, for every size, both transform types, sparse, dense and
+    /// saturating levels.
+    #[test]
+    fn residual_block_matches_the_composed_processes() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for n in [4usize, 8, 16, 32] {
+            for pred_mode in [PredMode::Intra, PredMode::Inter] {
+                for bit_depth in [8u8, 10, 12] {
+                    for trial in 0..60u64 {
+                        let extent = 1 + next() as usize % n;
+                        let magnitude = [3i64, 40, 700, 32767][trial as usize % 4];
+                        let mut levels = vec![0i32; n * n];
+                        for y in 0..extent {
+                            for x in 0..extent {
+                                if trial % 3 == 0 || next() % 4 == 0 {
+                                    let v = next() as i64 % (magnitude + 1);
+                                    levels[y * n + x] = v as i32;
+                                }
+                            }
+                        }
+                        let q_p = (next() % 52) as u32;
+                        let params = BlockParams {
+                            n_tbs: n,
+                            q_p,
+                            component: Component::Luma,
+                            pred_mode,
+                            bit_depth,
+                            extended_precision: false,
+                            transquant_bypass: false,
+                            transform_skip: false,
+                            transform_skip_rotation_enabled: false,
+                        };
+                        let d = scale_coefficients(&levels, n, q_p, bit_depth, false, None)
+                            .expect("scaling");
+                        let composed =
+                            inverse_transform(&d, n, pred_mode, Component::Luma, bit_depth, false)
+                                .expect("inverse transform");
+                        let shift = 20 - i32::from(bit_depth);
+                        let want: Vec<i32> = composed
+                            .iter()
+                            .map(|&v| (v + (1 << (shift - 1))) >> shift)
+                            .collect();
+                        let got = residual_block(&levels, None, params).expect("residual");
+                        assert_eq!(
+                            got, want,
+                            "n {n} {pred_mode:?} depth {bit_depth} trial {trial}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     /// §8.6.5 eq. 8-322 — horizontal RDPCM is a running sum along each

@@ -422,25 +422,37 @@ fn sao_ctb_core(
         // tile tests entirely.
         let vertical = v0 != 0 || v1 != 0;
         let horizontal = h0 != 0 || h1 != 0;
-        // equations 8-411 / 8-412 as one table over `2 + Sign + Sign`.
-        const EDGE_IDX: [usize; 5] = [1, 2, 0, 3, 4];
-        let off = &comp.offset_val;
+        // §8.7.3.2: a neighbour outside the picture, or in a different
+        // slice / tile with loop filtering across that boundary
+        // disabled, forces edgeIdx = 0 (no offset). Positions map to
+        // luma space for the CTB-grid lookup.
+        let usable = |x: usize, y: usize| -> bool {
+            [(h0, v0), (h1, v1)].into_iter().all(|(h, v)| {
+                let (nx, ny) = (x as i64 + i64::from(h), y as i64 + i64::from(v));
+                nx >= 0
+                    && ny >= 0
+                    && (nx as usize) < pw
+                    && (ny as usize) < ph
+                    && boundaries.is_none_or(|b| {
+                        b.neighbour_allowed(x * sw, y * sh, nx as usize * sw, ny as usize * sh)
+                    })
+            })
+        };
         for j in j0..j1.min(h) {
             let ysj = y_ctb + j;
             let border_row = vertical && (j == 0 || j + 1 == h);
             let dr = ysj - dst_y_origin;
             let drow = &mut dst[dr * dst_stride + x_ctb..dr * dst_stride + x_ctb + w];
-            // Interior samples (neighbours inside the CTB, hence inside
-            // the picture and the CTB's slice / tile): straight off the
-            // source rows.
-            let (lo, hi) = if border_row {
-                (0, 0)
-            } else if horizontal {
+            // The samples whose neighbours stay in the CTB's columns:
+            // straight off the source rows. In a border row they all
+            // read the same neighbouring CTB, so the test of one stands
+            // for the run.
+            let (lo, hi) = if horizontal {
                 (1.min(w), w.saturating_sub(1).max(1.min(w)))
             } else {
                 (0, w)
             };
-            if no_filter.is_none() && hi > lo {
+            if no_filter.is_none() && hi > lo && (!border_row || usable(x_ctb + lo, ysj)) {
                 let row = |dy: i32| {
                     let y = (ysj as i64 + i64::from(dy)) as usize;
                     let o = (y - src.y_origin) * src.stride;
@@ -452,26 +464,7 @@ fn sao_ctb_core(
                 let cur = &rc[x0..x0 + n];
                 let a = &r0[(x0 as i64 + i64::from(h0)) as usize..][..n];
                 let b = &r1[(x0 as i64 + i64::from(h1)) as usize..][..n];
-                // equations 8-411 / 8-412 as selects on the sign sum
-                // (no table read per sample, so the row vectorizes).
-                let o = [
-                    off[EDGE_IDX[0]],
-                    off[EDGE_IDX[1]],
-                    off[EDGE_IDX[2]],
-                    off[EDGE_IDX[3]],
-                    off[EDGE_IDX[4]],
-                ];
-                for (((d, &c), &a), &b) in drow[lo..hi].iter_mut().zip(cur).zip(a).zip(b) {
-                    let (c, a, b) = (i32::from(c), i32::from(a), i32::from(b));
-                    let s =
-                        i32::from(c > a) - i32::from(c < a) + i32::from(c > b) - i32::from(c < b);
-                    let mut v = o[2];
-                    v = if s == -2 { o[0] } else { v };
-                    v = if s == -1 { o[1] } else { v };
-                    v = if s == 1 { o[3] } else { v };
-                    v = if s == 2 { o[4] } else { v };
-                    *d = (c + v).clamp(0, max) as u16;
-                }
+                edge_offset_run(&mut drow[lo..hi], cur, a, b, comp, max as u16);
             }
             // The samples the row pass above did not cover.
             let rest = if no_filter.is_none() && hi > lo {
@@ -483,30 +476,8 @@ fn sao_ctb_core(
                 let d = &mut drow[i];
                 let xsi = x_ctb + i;
                 let border_col = horizontal && (i == 0 || i + 1 == w);
-                if border_row || border_col {
-                    let n0x = xsi as i64 + i64::from(h0);
-                    let n0y = ysj as i64 + i64::from(v0);
-                    let n1x = xsi as i64 + i64::from(h1);
-                    let n1y = ysj as i64 + i64::from(v1);
-                    // §8.7.3.2: a neighbour outside the picture forces
-                    // edgeIdx = 0 (no offset).
-                    let in_pic =
-                        |x: i64, y: i64| x >= 0 && y >= 0 && (x as usize) < pw && (y as usize) < ph;
-                    if !in_pic(n0x, n0y) || !in_pic(n1x, n1y) {
-                        continue;
-                    }
-                    // §8.7.3.2: a neighbour in a different slice / tile
-                    // with loop filtering across that boundary disabled
-                    // also forces edgeIdx = 0. Positions map to luma
-                    // space for the CTB-grid lookup.
-                    if let Some(b) = boundaries {
-                        let (lx, ly) = (xsi * sw, ysj * sh);
-                        if !b.neighbour_allowed(lx, ly, n0x as usize * sw, n0y as usize * sh)
-                            || !b.neighbour_allowed(lx, ly, n1x as usize * sw, n1y as usize * sh)
-                        {
-                            continue;
-                        }
-                    }
+                if (border_row || border_col) && !usable(xsi, ysj) {
+                    continue;
                 }
                 let cur = src.at(xsi, ysj);
                 let s0 = src.at(
@@ -546,11 +517,13 @@ fn sao_ctb_core(
             let drow = &mut dst[dr * dst_stride + x_ctb..dr * dst_stride + x_ctb + w];
             if no_filter.is_none() {
                 let o = (ysj - src.y_origin) * src.stride + x_ctb;
-                for (d, &c) in drow.iter_mut().zip(&src.buf[o..o + w]) {
-                    let c = i32::from(c);
-                    let off = comp.offset_val[band_table[(c >> band_shift) as usize]];
-                    *d = (c + off).clamp(0, max) as u16;
-                }
+                band_offset_run(
+                    drow,
+                    &src.buf[o..o + w],
+                    comp,
+                    band_shift as u32,
+                    max as u16,
+                );
                 continue;
             }
             for (i, d) in drow.iter_mut().enumerate() {
@@ -565,6 +538,71 @@ fn sao_ctb_core(
                 *d = (cur + off).clamp(0, max) as u16;
             }
         }
+    }
+}
+
+/// `Clip3( 0, max, c + off )` (equations 8-413 / 8-415) in 16-bit lanes:
+/// the positive and the negative part of the offset saturate one after
+/// the other.
+#[inline(always)]
+fn add_offset(c: u16, off: i16, max: u16) -> u16 {
+    c.saturating_add(off.max(0) as u16)
+        .saturating_sub(off.min(0).unsigned_abs())
+        .min(max)
+}
+
+/// `off` where `on`, else 0. The four cases of an offset exclude each
+/// other, so the callers OR them: a mask per case, where a chain of
+/// selects would be compiled to a table read per sample on AArch64.
+#[inline(always)]
+fn offset_when(on: bool, off: i16) -> i16 {
+    if on { off } else { 0 }
+}
+
+/// §8.7.3.2 edge offset of a run of samples `cur` with neighbours `a`
+/// and `b`: `SaoOffsetVal` by equations 8-411 / 8-412, which map
+/// `Sign + Sign` = -2, -1, 0, 1, 2 to the entries 1, 2, 0, 3, 4 (entry
+/// 0 is no offset). No lane is wider than the samples.
+#[inline]
+fn edge_offset_run(
+    dst: &mut [u16],
+    cur: &[u16],
+    a: &[u16],
+    b: &[u16],
+    comp: &ResolvedSaoComponent,
+    max: u16,
+) {
+    let [_, valley, half_valley, half_peak, peak] = comp.offset_val.map(|v| v as i16);
+    for (((d, &c), &a), &b) in dst.iter_mut().zip(cur).zip(a).zip(b) {
+        let s = i16::from(c > a) - i16::from(c < a) + i16::from(c > b) - i16::from(c < b);
+        let off = offset_when(s == -2, valley)
+            | offset_when(s == -1, half_valley)
+            | offset_when(s == 1, half_peak)
+            | offset_when(s == 2, peak);
+        *d = add_offset(c, off, max);
+    }
+}
+
+/// §8.7.3.2 band offset of a run of samples: equation 8-414 gives the
+/// four bands from `band_position` (modulo 32) the entries `1 ..= 4` of
+/// `SaoOffsetVal`, every other band none.
+#[inline]
+fn band_offset_run(
+    dst: &mut [u16],
+    cur: &[u16],
+    comp: &ResolvedSaoComponent,
+    band_shift: u32,
+    max: u16,
+) {
+    let first = u16::from(comp.band_position);
+    let [_, o0, o1, o2, o3] = comp.offset_val.map(|v| v as i16);
+    for (d, &c) in dst.iter_mut().zip(cur) {
+        let k = (c >> band_shift).wrapping_sub(first) & 31;
+        let off = offset_when(k == 0, o0)
+            | offset_when(k == 1, o1)
+            | offset_when(k == 2, o2)
+            | offset_when(k == 3, o3);
+        *d = add_offset(c, off, max);
     }
 }
 

@@ -6,6 +6,15 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Inverse transform kept in 16 bits, its column stage on eight columns at
+  once. Output unchanged.
+- Sample adaptive offset in 16-bit lanes; the border rows of a CTB run with
+  the inner ones. Output unchanged.
+- Luma deblocking filters the four lines of an edge segment at once. Output
+  unchanged.
+
 ### Fixed
 
 - A NAL unit or a picture that fails to decode no longer takes the rest of
