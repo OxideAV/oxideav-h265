@@ -6,6 +6,19 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.21](https://github.com/OxideAV/oxideav-h265/compare/v0.0.20...v0.0.21) - 2026-12-26
+
+### Fixed
+
+- fixup for #23: as_chunks for the constant-size rows (clippy 1.101)
+- fixup for #23: keep the flat-edge test's doc comment on its own test
+
+### Other
+
+- filter the four lines of a luma edge segment at once
+- sample adaptive offset in 16-bit lanes, border rows included
+- inverse transform in 16-bit storage, columns in lanes
+
 ### Changed
 
 - Inverse transform kept in 16 bits, its column stage on eight columns at
