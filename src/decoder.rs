@@ -25,8 +25,10 @@ use oxideav_core::{
 };
 
 use crate::hvcc::{
-    extradata_is_hvcc, extradata_is_lhvc, parse_hvcc_with_len, parse_lhvc, split_length_prefixed,
+    HvccError, extradata_is_hvcc, extradata_is_lhvc, nal_unit_from_coded, parse_hvcc_with_len,
+    parse_lhvc,
 };
+use crate::nal::{NalIter, NalUnit};
 use crate::out_shape::{OutShape, pixel_format};
 use crate::picture::{Picture, Plane};
 use crate::sequence::{DecodedFrame, LayerTarget, SequenceDecoder};
@@ -91,8 +93,9 @@ impl std::fmt::Debug for H265Decoder {
 
 /// The decoder's options: the typed form of the `CodecParameters::
 /// options` keys [`make_decoder`] reads, and the argument of
-/// [`make_decoder_with_options`]. All of them concern multi-layer
-/// (Annex F / G / H) streams; a single-layer stream ignores them.
+/// [`make_decoder_with_options`]. All but
+/// [`Self::conceal_missing_references`] concern multi-layer (Annex F /
+/// G / H) streams; a single-layer stream ignores those.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct H265DecoderOptions {
@@ -117,6 +120,15 @@ pub struct H265DecoderOptions {
     /// default. See
     /// [`SequenceDecoder::set_output_uninitialized_layers`].
     pub output_uninitialized_layers: bool,
+    /// `conceal_missing_references`: a reference picture the decoder
+    /// does not hold (its packet was lost or did not decode) is
+    /// replaced by the nearest picture of the same format it does
+    /// hold, so that the pictures after a loss come out — imperfect —
+    /// instead of being refused up to the next random access point.
+    /// Off by default: a picture whose reference is missing is refused
+    /// with an error. Single-layer streams only. See
+    /// [`SequenceDecoder::set_conceal_missing_references`].
+    pub conceal_missing_references: bool,
 }
 
 impl H265DecoderOptions {
@@ -158,6 +170,13 @@ impl H265DecoderOptions {
     #[must_use]
     pub fn with_output_uninitialized_layers(mut self, enabled: bool) -> Self {
         self.output_uninitialized_layers = enabled;
+        self
+    }
+
+    /// Set [`Self::conceal_missing_references`].
+    #[must_use]
+    pub fn with_conceal_missing_references(mut self, enabled: bool) -> Self {
+        self.conceal_missing_references = enabled;
         self
     }
 
@@ -231,6 +250,12 @@ impl CodecOptionsStruct for H265DecoderOptions {
             default: OptionValue::Bool(false),
             help: "multi-layer: also output the pictures of an enhancement layer not initialized yet (entered at a non-IRAP picture)",
         },
+        OptionField {
+            name: "conceal_missing_references",
+            kind: OptionKind::Bool,
+            default: OptionValue::Bool(false),
+            help: "loss concealment: replace a reference picture the decoder does not hold by the nearest one it holds instead of refusing the picture (single-layer streams)",
+        },
     ];
 
     fn apply(&mut self, key: &str, value: &OptionValue) -> Result<()> {
@@ -242,6 +267,7 @@ impl CodecOptionsStruct for H265DecoderOptions {
             "output_uninitialized_layers" => {
                 self.output_uninitialized_layers = value.as_bool()?;
             }
+            "conceal_missing_references" => self.conceal_missing_references = value.as_bool()?,
             other => {
                 return Err(Error::InvalidData(format!("unknown option '{other}'")));
             }
@@ -275,6 +301,12 @@ impl CodecOptionsStruct for H265DecoderOptions {
 /// enhancement layer that is not initialized yet — a layer entered at
 /// a non-IRAP picture, which F.8.1.6 otherwise decodes without output
 /// ([`SequenceDecoder::set_output_uninitialized_layers`]).
+/// `conceal_missing_references` (a boolean; default off) makes the
+/// decoder go on after a loss: a reference picture it does not hold is
+/// replaced by the nearest picture of the same format it holds, where
+/// by default the picture naming it is refused with an error, and so
+/// is every later one up to the next random access point
+/// ([`SequenceDecoder::set_conceal_missing_references`]).
 /// [`H265DecoderOptions`] is the typed form of these keys (its schema
 /// is declared on the registry entry); keys it does not list are
 /// ignored.
@@ -313,6 +345,7 @@ pub fn make_decoder_with_options(
     let mut nal_length_size = None;
     seq.set_layer_target(options.layer_target()?);
     seq.set_output_uninitialized_layers(options.output_uninitialized_layers);
+    seq.set_conceal_missing_references(options.conceal_missing_references);
     if !params.extradata.is_empty() {
         if extradata_is_hvcc(&params.extradata) {
             // hvcC record: out-of-band VPS/SPS/PPS (+ SEI) arrays,
@@ -359,6 +392,17 @@ pub fn make_decoder_with_options(
 }
 
 impl H265Decoder {
+    /// Feed one unit of a packet, or report why there is none.
+    fn push_unit<E: std::fmt::Display>(
+        &mut self,
+        unit: std::result::Result<NalUnit, E>,
+    ) -> Result<()> {
+        let unit = unit.map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))?;
+        self.seq
+            .push_nal_unit(unit)
+            .map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))
+    }
+
     /// Move decoded pictures into the reorder buffer and emit every
     /// frame that is guaranteed next in output order.
     fn drain(&mut self, flush: bool) {
@@ -369,6 +413,19 @@ impl H265Decoder {
             self.pts_queue.pop();
         }
         self.reorder.extend(self.seq.take_decoded());
+        // Neither does a picture that was lost: left in the queue, its
+        // PTS would go to the next frame, and every later frame would
+        // be early by one more picture for each one lost.
+        let unshown = self.seq.take_unshown_pts();
+        if !unshown.is_empty() {
+            let mut queued = std::mem::take(&mut self.pts_queue).into_vec();
+            for pts in unshown {
+                if let Some(i) = queued.iter().position(|q| q.0 == pts) {
+                    queued.swap_remove(i);
+                }
+            }
+            self.pts_queue = queued.into();
+        }
         // Output order: POC within a CVS, the layers of one access unit
         // consecutively by increasing nuh_layer_id.
         self.reorder
@@ -484,6 +541,37 @@ impl H265Decoder {
     }
 }
 
+/// The NAL units of one length-prefixed sample, one by one so that the
+/// decoder can go on after a malformed one; a cut sample ends the
+/// iteration with an error. More forgiving than
+/// [`split_length_prefixed`](crate::hvcc::split_length_prefixed): units
+/// of length 0 and zero bytes too few to be a prefix (padding some
+/// writers leave) are passed over.
+fn length_prefixed_units(
+    data: &[u8],
+    length_size: usize,
+) -> impl Iterator<Item = std::result::Result<NalUnit, HvccError>> + '_ {
+    let mut rest = data;
+    std::iter::from_fn(move || {
+        loop {
+            let Some((prefix, body)) = rest.split_at_checked(length_size) else {
+                let torn = rest.iter().any(|&b| b != 0);
+                rest = &[];
+                return torn.then_some(Err(HvccError::TruncatedSample));
+            };
+            let len = prefix.iter().fold(0, |len, &b| (len << 8) | b as usize);
+            let Some((unit, after)) = body.split_at_checked(len) else {
+                rest = &[];
+                return Some(Err(HvccError::TruncatedSample));
+            };
+            rest = after;
+            if !unit.is_empty() {
+                return Some(nal_unit_from_coded(unit).map_err(HvccError::from));
+            }
+        }
+    })
+}
+
 /// The `CodecParameters::layers` description of a VPS layer structure.
 fn layer_infos(structure: &[crate::sequence::LayerDescription]) -> Vec<LayerInfo> {
     structure
@@ -516,21 +604,27 @@ impl Decoder for H265Decoder {
         if let Some(pts) = packet.pts {
             self.pts_queue.push(std::cmp::Reverse(pts));
         }
+        // A unit that fails (it is often the picture before it that
+        // does, decoded only now that it is complete) does not stop the
+        // ones after it: the first error is reported once the packet
+        // is through.
+        self.seq.begin_packet(packet.pts);
+        let mut result = Ok(());
         if let Some(length_size) = self.nal_length_size {
-            let units = split_length_prefixed(&packet.data, length_size)
-                .map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))?;
-            for unit in units {
-                self.seq
-                    .push_nal_unit(unit)
-                    .map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))?;
+            for unit in length_prefixed_units(&packet.data, length_size) {
+                result = result.and(self.push_unit(unit));
             }
         } else {
-            self.seq
-                .push_annexb(&packet.data)
-                .map_err(|e| Error::InvalidData(format!("h265 decode: {e}")))?;
+            for unit in NalIter::new(&packet.data) {
+                result = result.and(self.push_unit(unit));
+            }
         }
+        self.seq.end_packet();
         self.drain(false);
-        Ok(())
+        match self.seq.take_deferred_error() {
+            Some(e) => result.and(Err(Error::InvalidData(format!("h265 decode: {e}")))),
+            None => result,
+        }
     }
 
     fn receive_frame(&mut self) -> Result<Frame> {

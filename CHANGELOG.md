@@ -28,6 +28,23 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 - Luma deblocking filters the four lines of an edge segment at once. Output
   unchanged.
 
+### Fixed
+
+- A NAL unit or a picture that fails to decode no longer takes the rest of
+  its packet, the next picture or the next parameter sets with it; empty
+  units and zero padding in length-prefixed samples are passed over
+- Frames after a lost picture keep their own timestamps instead of moving
+  one picture earlier for each one lost
+
+### Added
+
+- Opt-in loss concealment: with the `conceal_missing_references` decoder
+  option (`H265DecoderOptions::with_conceal_missing_references`,
+  `SequenceDecoder::set_conceal_missing_references`) a missing reference
+  picture is replaced by the nearest one the decoder holds, instead of
+  every picture up to the next random access point being refused. Off by
+  default: a missing reference is still reported as an error
+
 ## [0.0.20](https://github.com/OxideAV/oxideav-h265/compare/v0.0.19...v0.0.20) - 2026-12-13
 
 ### Other

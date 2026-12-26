@@ -128,6 +128,12 @@ pub struct LayeredPictureInputs {
     /// generated picture of this format. `None` leaves such entries
     /// unresolved.
     pub generate_unavailable: Option<UnavailableFormat>,
+    /// The sample format of this picture when a reference the DPB does
+    /// not hold is to be concealed: an entry of the current picture's
+    /// sets that resolves to "no reference picture" is replaced by the
+    /// nearest picture (in output order) of this format, when there is
+    /// one.
+    pub conceal_missing: Option<UnavailableFormat>,
 }
 
 /// The geometry of an §8.3.3.2 generated ("unavailable") picture.
@@ -146,6 +152,15 @@ pub struct UnavailableFormat {
 }
 
 impl UnavailableFormat {
+    /// Whether `picture` has this format.
+    fn is_of(&self, picture: &Picture) -> bool {
+        picture.width_luma() == self.width
+            && picture.height_luma() == self.height
+            && picture.chroma_array_type() == self.chroma_array_type
+            && picture.bit_depth_luma() == self.bit_depth_luma
+            && picture.bit_depth_chroma() == self.bit_depth_chroma
+    }
+
     /// §8.3.3.2: every sample at mid-range (`1 << ( BitDepth − 1 )`),
     /// every prediction mode `MODE_INTRA`.
     fn generate(&self) -> (Picture, std::sync::Arc<MotionField>) {
@@ -300,6 +315,45 @@ impl PictureSequenceState {
                         picture: picture.clone(),
                         motion: motion.clone(),
                     });
+                }
+            }
+        }
+
+        // Loss concealment: the stand-in joins the DPB under the missing
+        // picture's POC, so later pictures naming it find it there too.
+        if let Some(format) = layered.conceal_missing {
+            let sets = [
+                (&mut rps.st_curr_before, &lists.st_curr_before, false),
+                (&mut rps.st_curr_after, &lists.st_curr_after, false),
+                (&mut rps.lt_curr, &lists.lt_curr, true),
+            ];
+            for (set, pocs, long_term) in sets {
+                for (slot, &poc) in set.iter_mut().zip(pocs.iter()) {
+                    if slot.is_some() {
+                        continue;
+                    }
+                    let nearest = self
+                        .dpb
+                        .entries()
+                        .iter()
+                        .filter(|e| e.layer_id == header.layer_id && format.is_of(&e.picture))
+                        .min_by_key(|e| e.poc.abs_diff(poc));
+                    let Some(nearest) = nearest else {
+                        continue;
+                    };
+                    let stand_in = DpbEntry {
+                        poc,
+                        layer_id: header.layer_id,
+                        marking: if long_term {
+                            Marking::LongTerm
+                        } else {
+                            Marking::ShortTerm
+                        },
+                        picture: nearest.picture.clone(),
+                        motion: nearest.motion.clone(),
+                    };
+                    *slot = Some(self.dpb.len());
+                    self.dpb.insert(stand_in);
                 }
             }
         }
