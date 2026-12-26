@@ -6,6 +6,19 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.22](https://github.com/OxideAV/oxideav-h265/compare/v0.0.21...v0.0.22) - 2026-12-26
+
+### Fixed
+
+- fixup for #24: loss concealment is opt-in (conceal_missing_references)
+
+### Other
+
+- the #24 entries belong under Unreleased
+- Merge pull request #24 from alejandrosml/loss-resilience
+- Merge remote-tracking branch 'origin/master' into loss-resilience
+- Streaming decoder: one lost picture costs one picture
+
 ### Fixed
 
 - A NAL unit or a picture that fails to decode no longer takes the rest of
