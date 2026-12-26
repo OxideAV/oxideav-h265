@@ -923,7 +923,7 @@ fn scaled_inverse<const N: usize>(
 
     let mut d = [[0i16; N]; N];
     let (mut max_x, mut max_y, mut any) = (0usize, 0usize, false);
-    for (y, (lrow, drow)) in levels.chunks_exact(N).zip(&mut d).enumerate() {
+    for (y, (lrow, drow)) in levels.as_chunks::<N>().0.iter().zip(&mut d).enumerate() {
         // Most rows of a large block hold no level.
         if lrow.iter().fold(0, |acc, &level| acc | level) == 0 {
             continue;
@@ -970,7 +970,7 @@ fn scaled_inverse<const N: usize>(
         }
     }
     // Step 3, the row stage, and eq. 8-299.
-    for (row, out) in g.iter().zip(r.chunks_exact_mut(N)) {
+    for (row, out) in g.iter().zip(r.as_chunks_mut::<N>().0) {
         let mut y = [0i32; N];
         synthesize_1d(&row.map(i32::from), max_x + 1, tr_type, &mut y);
         for (o, v) in out.iter_mut().zip(y) {
