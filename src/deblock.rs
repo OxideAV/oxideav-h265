@@ -2684,8 +2684,6 @@ mod tests {
 
     // ----- §8.7.2.5.3 edge decision + §8.7.2.5.5 / .8 chroma -----
 
-    /// §8.7.2.5.3: a perfectly flat edge (d=0 < β) with no step picks the
-    /// strong filter (dE=2) and sets dEp=dEq=1 (dp=dq=0 < threshold).
     /// The four-line filter equals the per-sample equations on every
     /// decision, bit depth and sign of step.
     #[test]
@@ -2737,6 +2735,8 @@ mod tests {
         }
     }
 
+    /// §8.7.2.5.3: a perfectly flat edge (d=0 < β) with no step picks the
+    /// strong filter (dE=2) and sets dEp=dEq=1 (dp=dq=0 < threshold).
     #[test]
     fn edge_decision_flat_is_strong() {
         let flat = [[128, 128], [128, 128], [128, 128], [128, 128]];
