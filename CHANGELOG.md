@@ -6,6 +6,12 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.23](https://github.com/OxideAV/oxideav-h265/compare/v0.0.22...v0.0.23) - 2026-12-27
+
+### Other
+
+- Require oxideav-core 0.3
+
 ## [0.0.22](https://github.com/OxideAV/oxideav-h265/compare/v0.0.21...v0.0.22) - 2026-12-26
 
 ### Fixed
