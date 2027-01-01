@@ -326,3 +326,44 @@ fn staged_conformance_streams_decode_identically_under_any_budget() {
     eprintln!("{checked} staged streams checked");
     assert!(checked > 0, "no staged stream decoded");
 }
+
+#[test]
+fn staged_streams_keep_all_bytes_when_packetized() {
+    let Some(dir) = conformance_dir() else {
+        return;
+    };
+    let mut ctx = oxideav_core::RuntimeContext::new();
+    oxideav_h265::register(&mut ctx);
+    for spec in EXPECTED_PASS {
+        let (branch, stem) = spec.split_once('/').unwrap();
+        let Some(path) = ["bit", "bin"]
+            .iter()
+            .map(|ext| dir.join(branch).join(format!("{stem}.{ext}")))
+            .find(|p| p.is_file())
+        else {
+            continue;
+        };
+        let raw = std::fs::read(&path).unwrap();
+        let input = std::fs::File::open(path).unwrap();
+        let mut d = ctx
+            .containers
+            .open_demuxer("h265", Box::new(input), &ctx.codecs)
+            .unwrap_or_else(|e| panic!("{spec}: {e}"));
+        let mut at = 0;
+        loop {
+            match d.next_packet() {
+                Ok(p) => {
+                    let end = at + p.data.len();
+                    assert!(
+                        raw.get(at..end) == Some(p.data.as_slice()),
+                        "{spec}: byte {at}"
+                    );
+                    at = end;
+                }
+                Err(e) if e.is_eof() => break,
+                Err(e) => panic!("{spec} at {at}: {e}"),
+            }
+        }
+        assert_eq!(at, raw.len(), "{spec}");
+    }
+}

@@ -359,25 +359,37 @@ pub fn parse_hvcc(data: &[u8]) -> Result<HvccRecord, HvccError> {
 /// [`HvccError::TruncatedSample`] when the buffer ends mid-prefix or
 /// mid-unit; [`HvccError::Nal`] when a unit's header is malformed.
 pub fn split_length_prefixed(data: &[u8], length_size: usize) -> Result<Vec<NalUnit>, HvccError> {
-    debug_assert!(matches!(length_size, 1 | 2 | 4));
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        if pos + length_size > data.len() {
-            return Err(HvccError::TruncatedSample);
+    coded_nals(data, length_size)
+        .map(|nal| Ok(nal_unit_from_coded(nal?)?))
+        .collect()
+}
+
+/// Borrow the coded bytes unchanged when converting sample framing.
+/// Decoding and raw remuxing share the same length checks.
+pub(crate) fn coded_nals(
+    mut data: &[u8],
+    length_size: usize,
+) -> impl Iterator<Item = Result<&[u8], HvccError>> {
+    std::iter::from_fn(move || {
+        if data.is_empty() {
+            return None;
         }
-        let mut len = 0usize;
-        for &b in &data[pos..pos + length_size] {
-            len = (len << 8) | b as usize;
+        let sample = std::mem::take(&mut data);
+        if !matches!(length_size, 1 | 2 | 4) {
+            return Some(Err(HvccError::BadLengthSize));
         }
-        pos += length_size;
-        if pos + len > data.len() {
-            return Err(HvccError::TruncatedSample);
-        }
-        out.push(nal_unit_from_coded(&data[pos..pos + len])?);
-        pos += len;
-    }
-    Ok(out)
+        let Some((prefix, payload)) = sample.split_at_checked(length_size) else {
+            return Some(Err(HvccError::TruncatedSample));
+        };
+        let len = prefix
+            .iter()
+            .fold(0usize, |n, &b| (n << 8) | usize::from(b));
+        let Some((nal, rest)) = payload.split_at_checked(len) else {
+            return Some(Err(HvccError::TruncatedSample));
+        };
+        data = rest;
+        Some(Ok(nal))
+    })
 }
 
 #[cfg(test)]

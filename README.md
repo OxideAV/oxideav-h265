@@ -8,6 +8,13 @@ clean-room against ITU-T Recommendation H.265 | ISO/IEC 23008-2.
 
 [Engineering notes](ENGINEERING.md) cover decoder coverage, encoder modes, conformance streams and timing.
 
+`register` installs a raw HEVC reader and writer for `.hevc`, `.h265`
+and `.265`. The reader reports the initial SPS crop, pixel format,
+colour signal and timing. It buffers one access unit at a time (up to
+256 MiB) and leaves PTS unset because the file has no timestamps.
+The writer preserves Annex B packets and converts length-prefixed
+samples with an `hvcC` record to Annex B.
+
 ## Decode an Annex B stream
 
 ```toml

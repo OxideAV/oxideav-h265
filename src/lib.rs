@@ -271,6 +271,7 @@ pub mod decoder;
 pub mod dpb;
 pub mod encoder;
 // internal — exposed for tests/fuzz; not part of the stable API
+mod annex_b;
 #[doc(hidden)]
 pub mod hrd;
 pub mod hvcc;
@@ -608,9 +609,11 @@ impl From<VuiError> for Error {
 /// Register the software H.265 / HEVC encoder and decoder under the
 /// `"h265"` id (aliased `"hevc"`), claiming the common container tags
 /// (`hvc1` / `hev1` sample entries, the MP4 ObjectTypeIndication for
-/// HEVC, and the `HEVC` FourCC).
+/// HEVC, and the `HEVC` FourCC). Also register the raw Annex B reader
+/// and writer for `.hevc`, `.265` and `.h265`.
 pub fn register(ctx: &mut RuntimeContext) {
     use oxideav_core::{CodecCapabilities, CodecInfo, CodecTag, PixelFormat::*};
+    annex_b::register(&mut ctx.containers);
     for id in ["h265", "hevc"] {
         ctx.codecs.register(
             CodecInfo::new(id.into())
