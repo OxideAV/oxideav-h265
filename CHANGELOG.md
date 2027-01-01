@@ -6,6 +6,16 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.25](https://github.com/OxideAV/oxideav-h265/compare/v0.0.24...v0.0.25) - 2027-01-01
+
+### Added
+
+- read and write raw HEVC and convert hvcC samples to Annex B
+
+### Other
+
+- include the caller in HEVC wavefront, filter and tile budgets
+
 ## [0.0.24](https://github.com/OxideAV/oxideav-h265/compare/v0.0.23...v0.0.24) - 2027-01-01
 
 ### Fixed
