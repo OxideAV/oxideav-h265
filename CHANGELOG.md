@@ -6,6 +6,12 @@ to [SemVer](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.0.24](https://github.com/OxideAV/oxideav-h265/compare/v0.0.23...v0.0.24) - 2027-01-01
+
+### Fixed
+
+- register HEVC and H.265 as video with their encoder input formats
+
 ## [0.0.23](https://github.com/OxideAV/oxideav-h265/compare/v0.0.22...v0.0.23) - 2026-12-27
 
 ### Other
