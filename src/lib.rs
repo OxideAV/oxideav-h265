@@ -605,15 +605,38 @@ impl From<VuiError> for Error {
     }
 }
 
-/// Codec registration: the software H.265 / HEVC decoder under the
+/// Register the software H.265 / HEVC encoder and decoder under the
 /// `"h265"` id (aliased `"hevc"`), claiming the common container tags
 /// (`hvc1` / `hev1` sample entries, the MP4 ObjectTypeIndication for
 /// HEVC, and the `HEVC` FourCC).
 pub fn register(ctx: &mut RuntimeContext) {
-    use oxideav_core::{CodecInfo, CodecTag};
+    use oxideav_core::{CodecCapabilities, CodecInfo, CodecTag, PixelFormat::*};
     for id in ["h265", "hevc"] {
         ctx.codecs.register(
             CodecInfo::new(id.into())
+                .capabilities(
+                    CodecCapabilities::video(id)
+                        .with_lossy(true)
+                        .with_lossless(true)
+                        .with_pixel_formats(vec![
+                            Yuv420P,
+                            YuvJ420P,
+                            Yuv420P10Le,
+                            Yuv420P12Le,
+                            Yuv422P,
+                            YuvJ422P,
+                            Yuv422P10Le,
+                            Yuv422P12Le,
+                            Yuv444P,
+                            YuvJ444P,
+                            Yuv444P10Le,
+                            Yuv444P12Le,
+                            Gray8,
+                            Gray10Le,
+                            Gray12Le,
+                            Gray16Le,
+                        ]),
+                )
                 .decoder(decoder::make_decoder)
                 .decoder_options::<decoder::H265DecoderOptions>()
                 .encoder(encoder::make_encoder)
