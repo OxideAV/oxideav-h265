@@ -11,9 +11,8 @@
 //!   HEIC still pins;
 //! * the official `WPP_HIGH_TP_444_8BIT` stream (when the corpus is
 //!   staged) decodes identically threaded;
-//! * a budgeted single-still decode is never slower than the serial one
-//!   (a ratio bound that tolerates CI noise, on a stream the encoder
-//!   writes in the test).
+//! * a generated WPP still exercises multiple budgets with deblocking
+//!   and SAO. Run the timing check separately on a quiet machine.
 
 mod fixture_bytes;
 
@@ -244,12 +243,7 @@ fn hash_noise(x: i64, y: i64, salt: u64) -> i32 {
     (h & 0xFF) as i32
 }
 
-/// A WPP still the encoder writes in the test (1024x768, level-0 mode
-/// decision), decoded serial and under a four-worker budget: the
-/// budgeted decode is never slower (the bound tolerates CI noise and
-/// a two-core runner).
-#[test]
-fn budgeted_still_decode_is_not_slower_than_serial() {
+fn wpp_still() -> Vec<u8> {
     let (w, h) = (1024usize, 768usize);
     let (cw, ch) = (w / 2, h / 2);
     let mut y = vec![0u8; w * h];
@@ -297,8 +291,31 @@ fn budgeted_still_decode_is_not_slower_than_serial() {
         ],
     }))
     .expect("send");
-    let stream = enc.receive_packet().expect("packet").data;
+    enc.receive_packet().expect("packet").data
+}
 
+#[test]
+fn wpp_still_matches_across_budgets() {
+    let stream = wpp_still();
+    let serial = decode_with(&stream, 1);
+    assert_eq!(serial.len(), 1);
+    for workers in [2, 3, 4, 8] {
+        let parallel = decode_with(&stream, workers);
+        assert_eq!(parallel.len(), 1);
+        assert_eq!(parallel[0].poc, serial[0].poc);
+        assert!(
+            serial[0].picture == parallel[0].picture,
+            "WPP still at {workers} workers"
+        );
+    }
+}
+
+/// Run with `cargo test --release --test threaded_decode budgeted_still -- --ignored --nocapture`.
+/// Profiling instrumentation and concurrent tests distort wall-clock ratios.
+#[test]
+#[ignore = "isolated release-mode timing check"]
+fn budgeted_still_decode_is_not_slower_than_serial() {
+    let stream = wpp_still();
     let time_once = |threads: usize| {
         let t0 = Instant::now();
         let frames = decode_with(&stream, threads);
@@ -309,11 +326,7 @@ fn budgeted_still_decode_is_not_slower_than_serial() {
     let serial = decode_with(&stream, 1);
     let threaded = decode_with(&stream, 4);
     assert!(serial[0].picture == threaded[0].picture, "bytes identical");
-    // The sibling tests of this binary decode under their own budgets
-    // at the same time, so a single arm can land entirely inside a
-    // burst of contention on a small CI runner: interleave the two
-    // arms and keep the best of seven each, so one quiet window per arm
-    // is enough for a fair ratio.
+    // Interleave the two budgets and compare their best of seven.
     let (mut t1, mut t4) = (f64::MAX, f64::MAX);
     for _ in 0..7 {
         t1 = t1.min(time_once(1));

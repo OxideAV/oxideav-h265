@@ -288,6 +288,17 @@ pub(super) struct MergedPicture {
     pub filter_across: Vec<bool>,
 }
 
+// The caller is one worker. Build each closure here so the per-slice
+// chroma QP state can be cloned on the owner thread before it is sent.
+fn run_workers<F: FnOnce() + Send>(count: usize, make_worker: impl Fn() -> F) {
+    std::thread::scope(|scope| {
+        for _ in 1..count {
+            scope.spawn(make_worker());
+        }
+        make_worker()();
+    });
+}
+
 /// Decode the picture's CTB rows in a wavefront on up to `workers`
 /// threads and merge them (pre-filter). Bytes equal the serial decode.
 pub(super) fn decode_rows(
@@ -333,11 +344,10 @@ pub(super) fn decode_rows(
     let error: Mutex<Option<SequenceError>> = Mutex::new(None);
     let progress = Progress::new(h_ctbs);
     let halos: Vec<OnceLock<CtbHalo>> = (0..w_ctbs * h_ctbs).map(|_| OnceLock::new()).collect();
-    let next_row = AtomicUsize::new(0);
     {
         let (luma, cbp, crp) = pic.planes_mut();
         let (mflags, mmotion) = field.storage_mut(with_motion);
-        let mut sinks: Vec<Option<RowSink<'_>>> = Vec::with_capacity(h_ctbs);
+        let mut sinks: Vec<RowSink<'_>> = Vec::with_capacity(h_ctbs);
         let mut luma_rest = luma;
         let mut cb_rest = cbp;
         let mut cr_rest = crp;
@@ -376,7 +386,7 @@ pub(super) fn decode_rows(
             sa_rest = sar;
             let (fa, far) = std::mem::take(&mut fa_rest).split_at_mut(w_ctbs);
             fa_rest = far;
-            sinks.push(Some(RowSink {
+            sinks.push(RowSink {
                 luma: l,
                 cb: c1,
                 cr: c2,
@@ -387,54 +397,49 @@ pub(super) fn decode_rows(
                 sao: s,
                 slice_addr: sa,
                 filter_across: fa,
-            }));
+            });
         }
-        let sinks = Mutex::new(sinks);
+        let sinks = Mutex::new(sinks.into_iter().enumerate());
         let _ = sub_w;
 
-        std::thread::scope(|scope| {
-            for _ in 0..workers.min(h_ctbs) {
-                // Each worker carries its own copy of the per-slice
-                // reconstruction parameters (their chroma QP offset
-                // state is a per-slice `Cell`, which cannot be shared).
-                let my_params = params.clone();
-                let (sinks, halos, progress, error, edges, next_row) =
-                    (&sinks, &halos, &progress, &error, &edges, &next_row);
-                scope.spawn(move || {
-                    // A panicking worker must still release the rows
-                    // waiting on it (the scope re-raises the panic).
-                    struct Unblock<'p>(&'p Progress);
-                    impl Drop for Unblock<'_> {
-                        fn drop(&mut self) {
-                            if std::thread::panicking() {
-                                self.0.fail();
-                            }
+        run_workers(workers.min(h_ctbs), || {
+            // Each worker carries its own copy of the per-slice
+            // reconstruction parameters (their chroma QP offset
+            // state is a per-slice `Cell`, which cannot be shared).
+            let my_params = params.clone();
+            let (sinks, halos, progress, error, edges) =
+                (&sinks, &halos, &progress, &error, &edges);
+            move || {
+                // A panicking worker must still release the rows
+                // waiting on it (the scope re-raises the panic).
+                struct Unblock<'p>(&'p Progress);
+                impl Drop for Unblock<'_> {
+                    fn drop(&mut self) {
+                        if std::thread::panicking() {
+                            self.0.fail();
                         }
                     }
-                    let _unblock = Unblock(progress);
-                    loop {
-                        let r = next_row.fetch_add(1, Ordering::AcqRel);
-                        if r >= h_ctbs || progress.abort.load(Ordering::Acquire) {
+                }
+                let _unblock = Unblock(progress);
+                while !progress.abort.load(Ordering::Acquire) {
+                    let Some((r, sink)) = sinks.lock().unwrap_or_else(|e| e.into_inner()).next()
+                    else {
+                        break;
+                    };
+                    match decode_row(plan, inputs, &my_params, r, halos, progress) {
+                        Ok(band) => {
+                            merge_band(band, sink, edges, with_motion);
+                        }
+                        Err(e) => {
+                            let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(e);
+                            }
+                            progress.fail();
                             break;
                         }
-                        let sink = sinks.lock().unwrap_or_else(|e| e.into_inner())[r]
-                            .take()
-                            .expect("row sink taken once");
-                        match decode_row(plan, inputs, &my_params, r, halos, progress) {
-                            Ok(band) => {
-                                merge_band(band, sink, edges, with_motion);
-                            }
-                            Err(e) => {
-                                let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
-                                if slot.is_none() {
-                                    *slot = Some(e);
-                                }
-                                progress.fail();
-                                break;
-                            }
-                        }
                     }
-                });
+                }
             }
         });
     }
@@ -809,7 +814,7 @@ pub(crate) fn filter_picture_parallel(
     // tasks over the workers.
     let run_bands = |pic: &mut Picture, bounds: &[usize], f: &BandTask<'_>| {
         let (ly, cbp, crp) = pic.planes_mut();
-        let mut tasks: Vec<Option<RowChunks<'_>>> = Vec::new();
+        let mut tasks: Vec<RowChunks<'_>> = Vec::with_capacity(bounds.len() - 1);
         let (mut lr, mut cbr, mut crr) = (ly, cbp, crp);
         for r in 0..bounds.len() - 1 {
             let (y0, y1) = (bounds[r], bounds[r + 1]);
@@ -824,45 +829,38 @@ pub(crate) fn filter_picture_parallel(
             cbr = c1r;
             let (c2, c2r) = std::mem::take(&mut crr).split_at_mut((cy1 - cy0) * cw);
             crr = c2r;
-            tasks.push(Some((r, a, c1, c2)));
+            tasks.push((r, a, c1, c2));
         }
-        let tasks = Mutex::new(tasks);
-        let next = AtomicUsize::new(0);
-        std::thread::scope(|scope| {
-            for _ in 0..workers.min(bounds.len() - 1) {
-                scope.spawn(|| {
-                    loop {
-                        let i = next.fetch_add(1, Ordering::AcqRel);
-                        if i >= bounds.len() - 1 {
-                            break;
-                        }
-                        let (r, l, c1, c2) = tasks.lock().unwrap_or_else(|e| e.into_inner())[i]
-                            .take()
-                            .expect("task taken once");
-                        let (y0, _) = (bounds[r], bounds[r + 1]);
-                        let mut luma = SamplePlane {
-                            samples: l,
-                            width: pw,
-                            stride: pw,
-                            y_origin: y0,
-                        };
-                        let mut cb = SamplePlane {
-                            samples: c1,
-                            width: cw,
-                            stride: cw,
-                            y_origin: y0 / sub_h,
-                        };
-                        let mut cr = SamplePlane {
-                            samples: c2,
-                            width: cw,
-                            stride: cw,
-                            y_origin: y0 / sub_h,
-                        };
-                        f(r, &mut luma, chroma.then_some((&mut cb, &mut cr)));
-                    }
-                });
+        let tasks = Mutex::new(tasks.into_iter());
+        let worker = || {
+            loop {
+                let Some((r, l, c1, c2)) = tasks.lock().unwrap_or_else(|e| e.into_inner()).next()
+                else {
+                    break;
+                };
+                let y0 = bounds[r];
+                let mut luma = SamplePlane {
+                    samples: l,
+                    width: pw,
+                    stride: pw,
+                    y_origin: y0,
+                };
+                let mut cb = SamplePlane {
+                    samples: c1,
+                    width: cw,
+                    stride: cw,
+                    y_origin: y0 / sub_h,
+                };
+                let mut cr = SamplePlane {
+                    samples: c2,
+                    width: cw,
+                    stride: cw,
+                    y_origin: y0 / sub_h,
+                };
+                f(r, &mut luma, chroma.then_some((&mut cb, &mut cr)));
             }
-        });
+        };
+        run_workers(workers.min(bounds.len() - 1), || worker);
     };
 
     if slice.deblock_enabled
@@ -1192,36 +1190,34 @@ pub(super) fn decode_tiles(
     let abort = AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let n_tiles = plan.rects.len();
-    std::thread::scope(|scope| {
-        for _ in 0..workers.min(n_tiles) {
-            let my_params = params.clone();
-            let (merged, error, abort, next) = (&merged, &error, &abort, &next);
-            scope.spawn(move || {
-                loop {
-                    let t = next.fetch_add(1, Ordering::AcqRel);
-                    if t >= n_tiles || abort.load(Ordering::Acquire) {
+    run_workers(workers.min(n_tiles), || {
+        let my_params = params.clone();
+        let (merged, error, abort, next) = (&merged, &error, &abort, &next);
+        move || {
+            loop {
+                let t = next.fetch_add(1, Ordering::Relaxed);
+                if t >= n_tiles || abort.load(Ordering::Acquire) {
+                    break;
+                }
+                match decode_tile(plan, inputs, &my_params, t) {
+                    Ok(band) => {
+                        merged.lock().unwrap_or_else(|e| e.into_inner()).merge_rect(
+                            band,
+                            with_motion,
+                            w_ctbs,
+                            1usize << geom.ctb_log2,
+                        );
+                    }
+                    Err(e) => {
+                        let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
+                        if slot.is_none() {
+                            *slot = Some(e);
+                        }
+                        abort.store(true, Ordering::Release);
                         break;
                     }
-                    match decode_tile(plan, inputs, &my_params, t) {
-                        Ok(band) => {
-                            merged.lock().unwrap_or_else(|e| e.into_inner()).merge_rect(
-                                band,
-                                with_motion,
-                                w_ctbs,
-                                1usize << geom.ctb_log2,
-                            );
-                        }
-                        Err(e) => {
-                            let mut slot = error.lock().unwrap_or_else(|e| e.into_inner());
-                            if slot.is_none() {
-                                *slot = Some(e);
-                            }
-                            abort.store(true, Ordering::Release);
-                            break;
-                        }
-                    }
                 }
-            });
+            }
         }
     });
     if let Some(e) = error.into_inner().unwrap_or_else(|e| e.into_inner()) {
